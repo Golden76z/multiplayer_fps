@@ -1,19 +1,19 @@
 //! Maze Wars client.
 //!
-//! Milestone 3: CLI prompt + UDP connect handshake (offline-tolerant), then opens
-//! the window and lets you walk a level in first person — mouselook, WASD,
-//! walk/sprint/crouch stances, and circle-vs-grid collision. FPS shows in the
-//! title bar (the egui HUD with minimap arrives in milestone 4). Multiplayer
-//! state sync is milestone 5. See PLAN.md.
+//! Milestone 3/4: CLI prompt + UDP connect handshake (offline-tolerant), then a
+//! first-person walk through a level — mouselook, WASD, walk/sprint/crouch,
+//! circle-vs-grid collision — with an egui HUD: a minimap of the whole maze with
+//! your position + heading, an on-screen FPS counter, and a crosshair.
+//! Multiplayer state sync is milestone 5. See PLAN.md.
 
 use std::io::{self, Write};
 use std::net::UdpSocket;
 use std::time::Duration;
 
 use engine::glam::Vec3;
-use engine::{build_maze_mesh, Camera, Game, Gfx, InputState, Key, Mesh, SceneRenderer};
+use engine::{build_maze_mesh, egui, Camera, Game, Gfx, InputState, Key, Mesh};
 use shared::config::{self, Stance};
-use shared::map::MapFile;
+use shared::map::{Cell, MapFile};
 use shared::proto::{ClientMsg, Header, ServerMsg};
 use shared::wire;
 
@@ -88,11 +88,10 @@ fn collides(map: &MapFile, x: f32, z: f32) -> bool {
                 || cr < 0
                 || cc as u32 >= map.width
                 || cr as u32 >= map.height
-                || map.cell(cc as u32, cr as u32) == shared::map::Cell::Wall;
+                || map.cell(cc as u32, cr as u32) == Cell::Wall;
             if !is_wall {
                 continue;
             }
-            // Closest point on the cell AABB to the circle center.
             let minx = cc as f32 * cs;
             let minz = cr as f32 * cs;
             let nx = x.clamp(minx, minx + cs);
@@ -106,18 +105,38 @@ fn collides(map: &MapFile, x: f32, z: f32) -> bool {
     false
 }
 
+/// Build a top-down RGBA image of the maze for the minimap.
+fn minimap_image(map: &MapFile) -> egui::ColorImage {
+    let (w, h) = (map.width as usize, map.height as usize);
+    let mut px = vec![0u8; w * h * 4];
+    for r in 0..map.height {
+        for c in 0..map.width {
+            let (cr, cg, cb) = match map.cell(c, r) {
+                Cell::Wall => (60u8, 63, 75),
+                Cell::Spawn => (80, 170, 90),
+                Cell::Floor => (232, 224, 207),
+            };
+            let i = ((r as usize) * w + c as usize) * 4;
+            px[i] = cr;
+            px[i + 1] = cg;
+            px[i + 2] = cb;
+            px[i + 3] = 255;
+        }
+    }
+    egui::ColorImage::from_rgba_unmultiplied([w, h], &px)
+}
+
 struct ClientGame {
     map: MapFile,
     cam: Camera,
     eye: f32,
-    renderer: Option<SceneRenderer>,
     mesh: Option<Mesh>,
+    minimap: Option<egui::TextureHandle>,
     _player_id: Option<u16>,
 }
 
 impl ClientGame {
     fn new(map: MapFile, player_id: Option<u16>) -> ClientGame {
-        // Spawn at the first spawn cell (or map center), facing into the maze.
         let (sc, sr) = map.spawns().first().copied().unwrap_or((map.width / 2, map.height / 2));
         let (x, z) = config::cell_center(sc, sr);
         let eye = config::EYE_HEIGHT_WALK;
@@ -125,8 +144,8 @@ impl ClientGame {
             map,
             cam: Camera::new(Vec3::new(x, eye, z), std::f32::consts::FRAC_PI_2),
             eye,
-            renderer: None,
             mesh: None,
+            minimap: None,
             _player_id: player_id,
         }
     }
@@ -138,12 +157,10 @@ impl Game for ClientGame {
     }
 
     fn update(&mut self, dt: f32, input: &InputState) {
-        // Mouselook.
         self.cam.yaw += input.mouse_dx * MOUSE_SENS;
         self.cam.pitch = (self.cam.pitch - input.mouse_dy * MOUSE_SENS)
             .clamp(-config::PITCH_CLAMP_RAD, config::PITCH_CLAMP_RAD);
 
-        // Stance: sprint (Shift) outranks crouch (Ctrl).
         let stance = if input.pressed(Key::ShiftLeft) {
             Stance::Sprint
         } else if input.pressed(Key::ControlLeft) {
@@ -152,7 +169,6 @@ impl Game for ClientGame {
             Stance::Walk
         };
 
-        // Movement direction from WASD in the horizontal plane.
         let mut dir = Vec3::ZERO;
         if input.pressed(Key::KeyW) {
             dir += self.cam.forward_flat();
@@ -168,7 +184,6 @@ impl Game for ClientGame {
         }
         if dir.length_squared() > 0.0 {
             let step = dir.normalize() * stance.speed() * dt;
-            // Per-axis so the player slides along walls.
             let nx = self.cam.pos.x + step.x;
             if !collides(&self.map, nx, self.cam.pos.z) {
                 self.cam.pos.x = nx;
@@ -179,28 +194,70 @@ impl Game for ClientGame {
             }
         }
 
-        // Smooth crouch/stand eye-height transition.
         let target = stance.eye_height();
         self.eye += (target - self.eye) * (dt * 10.0).min(1.0);
         self.cam.pos.y = self.eye;
     }
 
-    fn render(&mut self, gfx: &mut Gfx, _fps: f32) {
-        if self.renderer.is_none() {
+    fn scene(&mut self, gfx: &Gfx) -> Option<(&Camera, &Mesh)> {
+        if self.mesh.is_none() {
             let data = build_maze_mesh(&self.map);
             self.mesh = Some(Mesh::upload(&gfx.device, &data));
-            self.renderer = Some(SceneRenderer::new(gfx));
         }
-        let renderer = self.renderer.as_mut().unwrap();
-        let mesh = self.mesh.as_ref().unwrap();
-        match renderer.render(gfx, &self.cam, mesh) {
-            Ok(()) => {}
-            Err(engine::wgpu::SurfaceError::Lost | engine::wgpu::SurfaceError::Outdated) => {
-                let size = gfx.size;
-                gfx.resize(size);
-            }
-            Err(e) => log::warn!("render error: {e:?}"),
+        Some((&self.cam, self.mesh.as_ref().unwrap()))
+    }
+
+    fn hud(&mut self, ctx: &egui::Context, fps: f32) {
+        if self.minimap.is_none() {
+            let img = minimap_image(&self.map);
+            self.minimap = Some(ctx.load_texture("minimap", img, egui::TextureOptions::NEAREST));
         }
+        let red = egui::Color32::from_rgb(230, 60, 60);
+
+        // FPS counter, top-left.
+        egui::Area::new(egui::Id::new("fps"))
+            .fixed_pos(egui::pos2(10.0, 8.0))
+            .show(ctx, |ui| {
+                ui.label(
+                    egui::RichText::new(format!("{fps:.0} FPS"))
+                        .size(16.0)
+                        .color(egui::Color32::WHITE),
+                );
+            });
+
+        // Minimap, top-right, showing the whole maze + own position/heading.
+        let tex = self.minimap.as_ref().unwrap().clone();
+        let dim = 180.0;
+        let cam = self.cam;
+        let (mw, mh) = (self.map.width as f32, self.map.height as f32);
+        egui::Area::new(egui::Id::new("minimap"))
+            .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-10.0, 10.0))
+            .show(ctx, |ui| {
+                let (rect, _) = ui.allocate_exact_size(egui::vec2(dim, dim), egui::Sense::hover());
+                ui.painter().image(
+                    tex.id(),
+                    rect,
+                    egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                    egui::Color32::WHITE,
+                );
+                let nx = (cam.pos.x / config::CELL_SIZE) / mw;
+                let nz = (cam.pos.z / config::CELL_SIZE) / mh;
+                let p = rect.min + egui::vec2(nx * dim, nz * dim);
+                ui.painter().circle_filled(p, 3.0, red);
+                let (sy, cy) = cam.yaw.sin_cos();
+                let dir = egui::vec2(cy, sy) * 11.0;
+                ui.painter().line_segment([p, p + dir], egui::Stroke::new(2.0, red));
+            });
+
+        // Crosshair at screen center.
+        let c = ctx.screen_rect().center();
+        let painter = ctx.layer_painter(egui::LayerId::new(
+            egui::Order::Foreground,
+            egui::Id::new("crosshair"),
+        ));
+        let stroke = egui::Stroke::new(2.0, egui::Color32::from_white_alpha(200));
+        painter.line_segment([c - egui::vec2(8.0, 0.0), c + egui::vec2(8.0, 0.0)], stroke);
+        painter.line_segment([c - egui::vec2(0.0, 8.0), c + egui::vec2(0.0, 8.0)], stroke);
     }
 }
 

@@ -1,10 +1,10 @@
 //! Maze Wars level editor (scaffold, bonus).
 //!
-//! Milestone 1: opens a window via the shared engine. The full tool — a 2D grid
-//! painter (Floor/Wall/Spawn) alongside a live 3D preview rendered with the same
-//! engine as the game — lands in a later milestone. See PLAN.md "Level editor".
+//! Opens a window via the shared engine. The full tool — a 2D grid painter
+//! (Floor/Wall/Spawn) alongside a live 3D preview rendered with the same engine
+//! as the game — lands in a later milestone. See PLAN.md "Level editor".
 
-use engine::{Game, Gfx, InputState};
+use engine::{egui, Game, InputState};
 use shared::map::MapFile;
 
 struct Editor {
@@ -13,17 +13,12 @@ struct Editor {
 }
 
 impl Game for Editor {
-    fn update(&mut self, _dt: f32, _input: &InputState) {
-        // TODO: egui paint pane + camera for the 3D preview.
-    }
+    fn update(&mut self, _dt: f32, _input: &InputState) {}
 
-    fn render(&mut self, gfx: &mut Gfx, _fps: f32) {
-        // Placeholder dark clear until the editor UI lands.
-        let _ = gfx.clear(engine::wgpu::Color {
-            r: 0.08,
-            g: 0.08,
-            b: 0.10,
-            a: 1.0,
+    fn hud(&mut self, ctx: &egui::Context, _fps: f32) {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            ui.heading("Maze Wars — Editor");
+            ui.label("2D paint + live 3D preview coming soon.");
         });
     }
 }

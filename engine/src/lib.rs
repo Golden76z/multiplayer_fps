@@ -1,6 +1,6 @@
 //! Project-scoped mini game engine: window + wgpu context, the run loop, input,
-//! camera, maze mesh building, and the scene renderer. Both `client` and
-//! `editor` build on this. See PLAN.md "engine crate".
+//! camera, maze mesh building, the 3D scene renderer, and an egui HUD overlay.
+//! Both `client` and `editor` build on this. See PLAN.md "engine crate".
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -17,6 +17,7 @@ mod input;
 mod maze;
 mod mesh;
 mod renderer;
+mod ui;
 
 pub use camera::Camera;
 pub use gfx::Gfx;
@@ -24,13 +25,15 @@ pub use input::{InputState, Key};
 pub use maze::build_maze_mesh;
 pub use mesh::{Mesh, MeshData, Vertex};
 pub use renderer::SceneRenderer;
+pub use ui::Ui;
 
 // Consistent shared versions for downstream crates.
+pub use egui;
 pub use glam;
 pub use wgpu;
 pub use winit;
 
-/// Rolling frame-rate tracker (averaged over a one-second window).
+/// Rolling frame-rate tracker (averaged over a half-second window).
 pub struct FpsCounter {
     last: Instant,
     frames: u32,
@@ -50,7 +53,6 @@ impl Default for FpsCounter {
 }
 
 impl FpsCounter {
-    /// Call once per rendered frame; returns seconds since the previous frame.
     pub fn tick(&mut self) -> f32 {
         let now = Instant::now();
         let dt = (now - self.last).as_secs_f32();
@@ -62,7 +64,7 @@ impl FpsCounter {
             self.frames = 0;
             self.elapsed = 0.0;
         }
-        dt.min(0.1) // clamp huge dt (e.g. after a stall) so physics stays sane
+        dt.min(0.1)
     }
 }
 
@@ -74,18 +76,42 @@ pub trait Game {
     }
     /// Advance simulation by `dt` seconds using the current input.
     fn update(&mut self, dt: f32, input: &InputState);
-    /// Draw a frame (the game owns presentation, via `SceneRenderer` or `Gfx::clear`).
-    fn render(&mut self, gfx: &mut Gfx, fps: f32);
+    /// The 3D scene to draw this frame, if any (camera + maze mesh).
+    fn scene(&mut self, _gfx: &Gfx) -> Option<(&Camera, &Mesh)> {
+        None
+    }
+    /// Draw the egui HUD/overlay for this frame.
+    fn hud(&mut self, _ctx: &egui::Context, _fps: f32) {}
 }
 
 struct App<G: Game> {
     title: String,
     window: Option<Arc<Window>>,
     gfx: Option<Gfx>,
+    scene: Option<SceneRenderer>,
+    ui: Option<Ui>,
     fps: FpsCounter,
     input: InputState,
     last_fps_shown: i32,
     game: G,
+}
+
+fn clear(encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureView, color: wgpu::Color) {
+    let _ = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some("clear"),
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view,
+            resolve_target: None,
+            depth_slice: None,
+            ops: wgpu::Operations {
+                load: wgpu::LoadOp::Clear(color),
+                store: wgpu::StoreOp::Store,
+            },
+        })],
+        depth_stencil_attachment: None,
+        timestamp_writes: None,
+        occlusion_query_set: None,
+    });
 }
 
 impl<G: Game> ApplicationHandler for App<G> {
@@ -94,22 +120,21 @@ impl<G: Game> ApplicationHandler for App<G> {
             return;
         }
         let attrs = Window::default_attributes().with_title(self.title.clone());
-        let window = Arc::new(
-            event_loop
-                .create_window(attrs)
-                .expect("failed to create window"),
-        );
+        let window = Arc::new(event_loop.create_window(attrs).expect("create window"));
         if self.game.grab_cursor() {
-            // Locked is ideal for FPS look; fall back to Confined where unsupported.
             if window.set_cursor_grab(CursorGrabMode::Locked).is_err() {
                 let _ = window.set_cursor_grab(CursorGrabMode::Confined);
             }
             window.set_cursor_visible(false);
         }
         let gfx = pollster::block_on(Gfx::new(window.clone())).expect("gfx init failed");
+        let scene = SceneRenderer::new(&gfx);
+        let ui = Ui::new(&gfx, &window);
         window.request_redraw();
         self.window = Some(window);
         self.gfx = Some(gfx);
+        self.scene = Some(scene);
+        self.ui = Some(ui);
     }
 
     fn device_event(&mut self, _el: &ActiveEventLoop, _id: DeviceId, event: DeviceEvent) {
@@ -119,6 +144,9 @@ impl<G: Game> ApplicationHandler for App<G> {
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        if let (Some(ui), Some(window)) = (self.ui.as_mut(), self.window.as_ref()) {
+            ui.on_event(window, &event);
+        }
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::KeyboardInput { event, .. } => {
@@ -135,24 +163,65 @@ impl<G: Game> ApplicationHandler for App<G> {
                     gfx.resize(size);
                 }
             }
-            WindowEvent::RedrawRequested => {
-                if let (Some(gfx), Some(window)) = (self.gfx.as_mut(), self.window.as_ref()) {
-                    let dt = self.fps.tick();
-                    self.game.update(dt, &self.input);
-                    self.game.render(gfx, self.fps.fps);
-                    self.input.end_frame();
-
-                    // Interim on-screen FPS via the title bar (egui HUD in milestone 4).
-                    let shown = self.fps.fps.round() as i32;
-                    if shown != self.last_fps_shown {
-                        window.set_title(&format!("{} — {} FPS", self.title, shown));
-                        self.last_fps_shown = shown;
-                    }
-                    window.request_redraw();
-                }
-            }
+            WindowEvent::RedrawRequested => self.render_frame(),
             _ => {}
         }
+    }
+}
+
+impl<G: Game> App<G> {
+    fn render_frame(&mut self) {
+        let dt = self.fps.tick();
+        self.game.update(dt, &self.input);
+        self.input.end_frame();
+        let fps = self.fps.fps;
+
+        let (gfx, window, scene_r, ui) = match (
+            self.gfx.as_mut(),
+            self.window.as_ref(),
+            self.scene.as_mut(),
+            self.ui.as_mut(),
+        ) {
+            (Some(a), Some(b), Some(c), Some(d)) => (a, b, c, d),
+            _ => return,
+        };
+
+        let frame = match gfx.surface.get_current_texture() {
+            Ok(f) => f,
+            Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
+                let s = gfx.size;
+                gfx.resize(s);
+                return;
+            }
+            Err(_) => return,
+        };
+        let view = frame
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let mut encoder = gfx
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame") });
+
+        {
+            if let Some((cam, mesh)) = self.game.scene(gfx) {
+                scene_r.draw(gfx, &mut encoder, &view, cam, mesh);
+            } else {
+                clear(&mut encoder, &view, SceneRenderer::SKY);
+            }
+        }
+        ui.render(gfx, &mut encoder, &view, window, |ctx| {
+            self.game.hud(ctx, fps)
+        });
+
+        gfx.queue.submit(std::iter::once(encoder.finish()));
+        frame.present();
+
+        let shown = fps.round() as i32;
+        if shown != self.last_fps_shown {
+            window.set_title(&format!("{} — {} FPS", self.title, shown));
+            self.last_fps_shown = shown;
+        }
+        window.request_redraw();
     }
 }
 
@@ -164,6 +233,8 @@ pub fn run<G: Game + 'static>(title: &str, game: G) -> anyhow::Result<()> {
         title: title.to_string(),
         window: None,
         gfx: None,
+        scene: None,
+        ui: None,
         fps: FpsCounter::default(),
         input: InputState::default(),
         last_fps_shown: -1,

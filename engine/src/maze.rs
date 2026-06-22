@@ -52,7 +52,7 @@ fn label_buildings(map: &MapFile) -> (Vec<i32>, usize) {
             labels[idx(c, r)] = id;
             stack.push((c, r));
             while let Some((cc, cr)) = stack.pop() {
-                let mut visit = |nc: u32, nr: u32, labels: &mut [i32], stack: &mut Vec<(u32, u32)>| {
+                let visit = |nc: u32, nr: u32, labels: &mut [i32], stack: &mut Vec<(u32, u32)>| {
                     if map.cell(nc, nr) == Cell::Wall && labels[idx(nc, nr)] == -1 {
                         labels[idx(nc, nr)] = id;
                         stack.push((nc, nr));
