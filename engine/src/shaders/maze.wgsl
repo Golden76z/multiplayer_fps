@@ -1,11 +1,10 @@
-// Procedural city shader. Transforms by the camera view-projection and shades
-// surfaces by kind using world-space position:
-//   kind 0 = wall facade (rows/columns of windows)
-//   kind 1 = street/floor (cobblestone speckle)
-//   kind 2 = roof (flat tint)
+// Procedural city shader. All surface detail is generated from world position;
+// no texture images. Kinds: 0 = wall facade, 1 = street, 2 = roof.
 
 struct Camera {
     view_proj: mat4x4<f32>,
+    cam_pos: vec3<f32>,
+    _pad: f32,
 };
 @group(0) @binding(0) var<uniform> camera: Camera;
 
@@ -14,6 +13,7 @@ struct VsIn {
     @location(1) normal: vec3<f32>,
     @location(2) color: vec3<f32>,
     @location(3) kind: f32,
+    @location(4) seed: f32,
 };
 
 struct VsOut {
@@ -22,66 +22,132 @@ struct VsOut {
     @location(1) normal: vec3<f32>,
     @location(2) color: vec3<f32>,
     @location(3) kind: f32,
+    @location(4) seed: f32,
 };
 
 @vertex
 fn vs_main(in: VsIn) -> VsOut {
     var out: VsOut;
     out.clip = camera.view_proj * vec4<f32>(in.pos, 1.0);
-    out.world = in.pos;       // mesh is already in world space
+    out.world = in.pos;
     out.normal = in.normal;
     out.color = in.color;
     out.kind = in.kind;
+    out.seed = in.seed;
     return out;
 }
 
 fn hash21(p: vec2<f32>) -> f32 {
-    var h = dot(p, vec2<f32>(127.1, 311.7));
-    return fract(sin(h) * 43758.5453);
+    return fract(sin(dot(p, vec2<f32>(127.1, 311.7))) * 43758.5453);
 }
 
-// Windows on a facade. `horiz` runs along the wall, `y` is height.
-fn facade(color: vec3<f32>, horiz: f32, y: f32) -> vec3<f32> {
-    // Ground floor a bit darker (street level / shopfronts).
-    var base = color;
-    if (y < 3.0) {
-        base = color * 0.8;
-    }
-    // Window grid: ~2.0 m horizontal pitch, 3.0 m (one storey) vertical pitch.
-    let u = fract(horiz / 2.0);
-    let v = fract(y / 3.0);
-    let in_window = u > 0.28 && u < 0.72 && v > 0.35 && v < 0.85 && y > 1.2;
-    if (in_window) {
-        // Glassy dark blue, with a little random "lit window" variation.
-        let lit = step(0.78, hash21(vec2<f32>(floor(horiz / 2.0), floor(y / 3.0))));
-        let glass = vec3<f32>(0.12, 0.16, 0.22);
-        let warm = vec3<f32>(0.95, 0.82, 0.55);
-        return mix(glass, warm, lit * 0.6);
-    }
-    return base;
+fn parity(x: f32) -> f32 {
+    return x - 2.0 * floor(x * 0.5); // 0 or 1 for integer x
 }
 
+// ---- facade: plaster + storey cornices + framed windows + ground doors ----
+fn facade(color: vec3<f32>, horiz: f32, y: f32, seed: f32) -> vec3<f32> {
+    let STOREY = 3.0;
+    let BAY = 2.0; // horizontal window pitch (meters)
+
+    // Plaster base with subtle large-scale tint variation + fine grain.
+    let grain = 0.94 + 0.06 * hash21(floor(vec2<f32>(horiz * 6.0, y * 6.0)));
+    var wall = color * grain;
+
+    // Thin darker cornice band at each storey boundary.
+    let fy = fract(y / STOREY);
+    let cornice = smoothstep(0.0, 0.06, fy) * smoothstep(0.0, 0.06, 1.0 - fy);
+    wall = wall * mix(0.75, 1.0, cornice);
+
+    // Ground floor: darker base with a door per bay instead of a window.
+    if (y < STOREY) {
+        let du = abs(fract(horiz / BAY) - 0.5);
+        let door = step(du, 0.16) * step(0.25, y) * step(y, 2.4);
+        let base = color * 0.72;
+        return mix(base, vec3<f32>(0.10, 0.08, 0.07), door);
+    }
+
+    // Upper floors: framed window centered in each bay/storey.
+    let u = fract(horiz / BAY) - 0.5;
+    let v = fract(y / STOREY) - 0.5;
+    let hw = 0.24; // window half-width (bay fraction)
+    let hh = 0.30; // window half-height (storey fraction)
+    let inwin = abs(u) < hw && abs(v) < hh;
+    if (!inwin) {
+        return wall;
+    }
+    // Frame border + central mullion/transom bars.
+    let border = abs(u) > hw - 0.05 || abs(v) > hh - 0.06;
+    let mullion = abs(u) < 0.02 || abs(v) < 0.025;
+    if (border || mullion) {
+        return vec3<f32>(0.16, 0.15, 0.14); // dark window frame
+    }
+    // Glass: occasional warm lit window (per bay/storey/building).
+    let cell = vec2<f32>(floor(horiz / BAY), floor(y / STOREY));
+    let r = hash21(cell + seed * 37.0);
+    let lit = step(0.82, r);
+    let glass = vec3<f32>(0.13, 0.17, 0.24);
+    let warm = vec3<f32>(0.98, 0.84, 0.55) * (0.7 + 0.3 * hash21(cell + 5.0));
+    return mix(glass, warm, lit);
+}
+
+// ---- street: offset cobblestone rows with mortar ----
 fn cobble(p: vec2<f32>) -> vec3<f32> {
-    // Speckled grey stones on a ~0.7 m grid.
-    let cellp = floor(p / 0.7);
-    let n = hash21(cellp);
-    let tone = 0.26 + 0.12 * n;
-    return vec3<f32>(tone, tone, tone * 1.05);
+    let S = 0.55; // stone size (meters)
+    let row = floor(p.y / S);
+    let off = parity(row) * 0.5;       // brick-style half offset on alternate rows
+    let gx = fract(p.x / S + off);
+    let gy = fract(p.y / S);
+    // Mortar gaps near the cell borders.
+    let stone = smoothstep(0.06, 0.16, gx) * smoothstep(0.06, 0.16, 1.0 - gx)
+              * smoothstep(0.06, 0.16, gy) * smoothstep(0.06, 0.16, 1.0 - gy);
+    let n = hash21(vec2<f32>(floor(p.x / S + off), row));
+    let stone_col = vec3<f32>(0.30, 0.30, 0.33) * (0.8 + 0.35 * n);
+    let mortar_col = vec3<f32>(0.17, 0.17, 0.18);
+    return mix(mortar_col, stone_col, stone);
+}
+
+// ---- roof: tile rows ----
+fn roof(color: vec3<f32>, p: vec2<f32>, seed: f32) -> vec3<f32> {
+    let T = 0.6;
+    let dir = mix(p.x, p.y, step(0.5, seed)); // vary ridge direction per building
+    let band = smoothstep(0.0, 0.1, fract(dir / T));
+    let tile = color * mix(0.7, 1.05, band);
+    let n = hash21(floor(p / T));
+    return tile * (0.9 + 0.15 * n);
 }
 
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let light_dir = normalize(vec3<f32>(0.4, 1.0, 0.3));
-    let d = max(dot(normalize(in.normal), light_dir), 0.0);
-    let shade = 0.4 + 0.6 * d;
+    let nrm = normalize(in.normal);
+    let diff = max(dot(nrm, light_dir), 0.0);
+    let shade = 0.42 + 0.58 * diff;
+
+    let dist = length(in.world - camera.cam_pos);
+    // Fade fine procedural detail with distance to avoid shimmer/aliasing.
+    let detail = 1.0 - smoothstep(18.0, 55.0, dist);
 
     var albedo = in.color;
     if (in.kind < 0.5) {
-        // Wall: pick the horizontal axis from the facing direction.
         let horiz = select(in.world.x, in.world.z, abs(in.normal.x) > 0.5);
-        albedo = facade(in.color, horiz, in.world.y);
+        let f = facade(in.color, horiz, in.world.y, in.seed);
+        albedo = mix(in.color * 0.88, f, detail); // far facades = flat plaster
     } else if (in.kind < 1.5) {
-        albedo = cobble(in.world.xz);
+        let cb = cobble(in.world.xz);
+        albedo = mix(vec3<f32>(0.27, 0.27, 0.30), cb, detail);
+    } else if (in.kind < 2.5) {
+        albedo = roof(in.color, in.world.xz, in.seed);
+    } else {
+        albedo = in.color; // plain flat-shaded prop (balcony, etc.)
     }
-    return vec4<f32>(albedo * shade, 1.0);
+
+    var col = albedo * shade;
+
+    // Distance fog into the sky color for depth.
+    let sky = vec3<f32>(0.45, 0.62, 0.80);
+    let fog = smoothstep(25.0, 110.0, dist);
+    col = mix(col, sky, fog);
+
+    return vec4<f32>(col, 1.0);
 }

@@ -11,6 +11,8 @@ pub struct Vertex {
     pub color: [f32; 3],
     /// Surface kind for the shader: 0 = wall facade, 1 = street/floor, 2 = roof.
     pub kind: f32,
+    /// Per-building random seed in 0..1 (varies windows/tiles per building).
+    pub seed: f32,
 }
 
 impl Vertex {
@@ -38,6 +40,11 @@ impl Vertex {
                 shader_location: 3,
                 format: wgpu::VertexFormat::Float32,
             },
+            wgpu::VertexAttribute {
+                offset: 40,
+                shader_location: 4,
+                format: wgpu::VertexFormat::Float32,
+            },
         ],
     };
 }
@@ -58,6 +65,7 @@ impl MeshData {
         normal: [f32; 3],
         color: [f32; 3],
         kind: f32,
+        seed: f32,
     ) {
         let base = self.vertices.len() as u32;
         for &p in &corners {
@@ -66,10 +74,33 @@ impl MeshData {
                 normal,
                 color,
                 kind,
+                seed,
             });
         }
         self.indices
             .extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+    }
+
+    /// Push a single triangle (e.g. a gable end).
+    pub fn push_tri(
+        &mut self,
+        corners: [[f32; 3]; 3],
+        normal: [f32; 3],
+        color: [f32; 3],
+        kind: f32,
+        seed: f32,
+    ) {
+        let base = self.vertices.len() as u32;
+        for &p in &corners {
+            self.vertices.push(Vertex {
+                pos: p,
+                normal,
+                color,
+                kind,
+                seed,
+            });
+        }
+        self.indices.extend_from_slice(&[base, base + 1, base + 2]);
     }
 }
 

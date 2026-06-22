@@ -34,7 +34,7 @@ impl SceneRenderer {
 
         let camera_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("camera-uniform"),
-            size: 64, // mat4x4<f32>
+            size: 80, // mat4x4<f32> (64) + vec3 cam_pos + pad (16)
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -43,7 +43,7 @@ impl SceneRenderer {
             label: Some("camera-bgl"),
             entries: &[wgpu::BindGroupLayoutEntry {
                 binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX,
+                visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
                 ty: wgpu::BindingType::Buffer {
                     ty: wgpu::BufferBindingType::Uniform,
                     has_dynamic_offset: false,
@@ -125,8 +125,14 @@ impl SceneRenderer {
 
         let aspect = w as f32 / h.max(1) as f32;
         let vp: Mat4 = camera.view_proj(aspect);
+        // 80-byte uniform: view_proj (16 f32) then cam_pos (+pad).
+        let mut data = [0.0f32; 20];
+        data[..16].copy_from_slice(&vp.to_cols_array());
+        data[16] = camera.pos.x;
+        data[17] = camera.pos.y;
+        data[18] = camera.pos.z;
         gfx.queue
-            .write_buffer(&self.camera_buf, 0, bytemuck::cast_slice(&vp.to_cols_array()));
+            .write_buffer(&self.camera_buf, 0, bytemuck::cast_slice(&data));
 
         let frame = gfx.surface.get_current_texture()?;
         let view = frame
