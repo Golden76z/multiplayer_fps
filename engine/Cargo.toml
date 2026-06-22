@@ -1,0 +1,20 @@
+[package]
+name = "engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+shared = { path = "../shared" }
+wgpu.workspace = true
+winit.workspace = true
+pollster.workspace = true
+bytemuck.workspace = true
+glam.workspace = true
+log.workspace = true
+env_logger.workspace = true
+anyhow.workspace = true
+# UI trio — pulled in now so client/editor can use egui through the engine.
+egui.workspace = true
+egui-wgpu.workspace = true
+egui-winit.workspace = true

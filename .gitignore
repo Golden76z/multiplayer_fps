@@ -13,6 +13,13 @@ target
 # Contains mutation testing data
 **/mutants.out*/
 
+# Raw OpenStreetMap/Overpass cache dumps (large, regenerable via maptool)
+rouen*.json
+*.osm.json
+
+# Generated map previews (regenerable via tools/preview_maps.py)
+/preview/
+
 # RustRover
 #  JetBrains specific template is maintained in a separate JetBrains.gitignore that can
 #  be found at https://github.com/github/gitignore/blob/main/Global/JetBrains.gitignore

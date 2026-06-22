@@ -1,0 +1,47 @@
+# Workspace manifest for the Maze Wars 3D multiplayer FPS.
+# See PLAN.md for the full architecture.
+[workspace]
+resolver = "2"
+members = ["shared", "engine", "server", "client", "editor", "maptool"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+authors = ["Damien"]
+
+# Centralized, version-matched dependencies. The wgpu / winit / egui trio MUST
+# move together (see PLAN.md "Pinned dependencies").
+[workspace.dependencies]
+# --- shared / data ---
+serde = { version = "1", features = ["derive"] }
+bincode = "1.3"          # stable serde API: serialize() / deserialize()
+ron = "0.8"              # human-editable maps + config
+glam = { version = "0.30", features = ["serde"] }
+
+# --- rendering trio (locked compatible set, June 2026) ---
+wgpu = "27"
+winit = "0.30"
+egui = "0.33"
+egui-wgpu = "0.33"
+egui-winit = "0.33"
+pollster = "0.4"         # block_on for surface creation in resumed()
+bytemuck = { version = "1", features = ["derive"] }
+
+# --- utility ---
+log = "0.4"
+env_logger = "0.11"
+anyhow = "1"
+fastrand = "2"
+clap = { version = "4", features = ["derive"] }
+
+# --- maptool: OSM fetch + parse (cross-platform TLS, no OpenSSL) ---
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
+serde_json = "1"
+
+# Optimize dependencies even in debug so the game is playable while developing.
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.dev]
+opt-level = 1

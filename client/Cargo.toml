@@ -1,0 +1,16 @@
+[package]
+name = "client"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "maze-client"
+path = "src/main.rs"
+
+[dependencies]
+engine = { path = "../engine" }
+shared = { path = "../shared" }
+anyhow.workspace = true
+log.workspace = true
+env_logger.workspace = true
